@@ -1202,7 +1202,22 @@ class OpenWhiskTestSequenceJava(
 
 
 class KnativeTestSequence:
+    """Shared deployment setup for benchmarks running on Knative."""
+
     def get_deployment(self, benchmark_name, architecture, deployment_type):
+        """Get a Knative deployment client for the specified configuration.
+
+        Args:
+            benchmark_name: Name of the benchmark to deploy
+            architecture: Architecture to deploy on (x64)
+            deployment_type: Deployment type (package)
+
+        Returns:
+            An initialized Knative deployment client
+
+        Raises:
+            AssertionError: If cloud_config is not set
+        """
         deployment_name = "knative"
         assert cloud_config, "Cloud configuration is required"
 
@@ -1230,7 +1245,7 @@ class KnativeTestSequencePython(
     deployment_name="knative",
     triggers=[Trigger.TriggerType.HTTP],
 ):
-    pass
+    """Test suite for Python benchmarks on Knative."""
 
 
 class KnativeTestSequenceNodejs(
@@ -1243,7 +1258,7 @@ class KnativeTestSequenceNodejs(
     deployment_name="knative",
     triggers=[Trigger.TriggerType.HTTP],
 ):
-    pass
+    """Test suite for Node.js benchmarks on Knative."""
 
 
 class LocalTestSequence:
