@@ -23,7 +23,7 @@ from sebs.storage.resources import SelfHostedSystemResources
 from sebs.storage.s3compatible import S3CompatibleStorage
 from sebs.utils import LoggingHandlers, execute
 from sebs.knative.triggers import LibraryTrigger, HTTPTrigger
-from typing import Dict, Tuple, Type, List, Optional
+from typing import Any, Dict, Tuple, Type, List, Optional
 import docker
 from .function import KnativeFunction, KnativeFunctionConfig
 from typing import cast
@@ -346,7 +346,7 @@ class Knative(System):
         if self.config.resources.storage_config:
             storage_envs = self.config.resources.storage_config.envs()
         # Generate func.yaml
-        func_yaml_content = {
+        func_yaml_content: Dict[str, Any] = {
             "specVersion": "0.36.0",
             "name": sanitized_benchmark_name,
             "runtime": "node" if language_name == "nodejs" else language_name,
@@ -370,6 +370,17 @@ class Knative(System):
         }
 
         yaml_out = os.path.join(directory, "func.yaml")
+        # SEBS_FUNCTION_<NAME> overrides the storage settings given to functions,
+        # e.g., to use other storage than the one SeBS reaches from the host.
+        for env in func_yaml_content["run"]["envs"]:
+            override = os.getenv("SEBS_FUNCTION_" + env["name"])
+            if override is not None:
+                env["value"] = override
+        for name in ("MINIO_STORAGE_SECURE", "MINIO_STORAGE_CA_CERT"):
+            if os.getenv("SEBS_FUNCTION_" + name) is not None:
+                func_yaml_content["run"]["envs"].append(
+                    {"name": name, "value": os.environ["SEBS_FUNCTION_" + name]}
+                )
         with open(yaml_out, "w") as yaml_file:
             yaml.dump(func_yaml_content, yaml_file, default_flow_style=False)
 
