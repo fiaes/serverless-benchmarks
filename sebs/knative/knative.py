@@ -365,6 +365,8 @@ class Knative(System):
                         "name": "MINIO_STORAGE_SECRET_KEY",
                         "value": storage_envs.get("MINIO_SECRET_KEY", ""),
                     },
+                    # The wrapper defaults to HTTPS; self-hosted SeBS storage is plain HTTP.
+                    {"name": "MINIO_STORAGE_SECURE", "value": "false"},
                 ]
             },
         }
@@ -376,7 +378,12 @@ class Knative(System):
             override = os.getenv("SEBS_FUNCTION_" + env["name"])
             if override is not None:
                 env["value"] = override
-        for name in ("MINIO_STORAGE_SECURE", "MINIO_STORAGE_CA_CERT"):
+        for name in (
+            "MINIO_STORAGE_CA_CERT",
+            "MINIO_STORAGE_REGION",
+            "MINIO_STORAGE_TIMEOUT",
+            "MINIO_STORAGE_RETRIES",
+        ):
             if os.getenv("SEBS_FUNCTION_" + name) is not None:
                 func_yaml_content["run"]["envs"].append(
                     {"name": name, "value": os.environ["SEBS_FUNCTION_" + name]}
