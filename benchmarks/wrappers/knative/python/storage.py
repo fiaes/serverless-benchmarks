@@ -20,7 +20,14 @@ class storage:
 
             timeout = timedelta(seconds=1).seconds
 
+            secure = os.getenv("MINIO_STORAGE_SECURE", "false").lower() == "true"
+            tls_options = {}
+            if secure:
+                import ssl
+                tls_options["ssl_context"] = ssl.create_default_context(
+                    cadata=os.environ["MINIO_STORAGE_CA_CERT"])
             mgr = urllib3.PoolManager(
+                **tls_options,
                 timeout=urllib3.util.Timeout(connect=timeout, read=timeout),
                 maxsize=10,
                 retries=urllib3.Retry(
@@ -31,7 +38,7 @@ class storage:
                 os.getenv("MINIO_STORAGE_CONNECTION_URL"),
                 access_key=os.getenv("MINIO_STORAGE_ACCESS_KEY"),
                 secret_key=os.getenv("MINIO_STORAGE_SECRET_KEY"),
-                secure=False,
+                secure=secure,
                 http_client=mgr,
             )
         except Exception as e:
