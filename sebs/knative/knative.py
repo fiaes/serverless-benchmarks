@@ -278,12 +278,10 @@ class Knative(System):
             "s2i",
             "--builder-image",
             builder_image,
-            "--registry",
-            repository_name,
             "--path",
             directory,
             "--image",
-            image_tag,
+            f"{repository_name}:{image_tag}",
         ]
 
         self.logging.info(f"Running build command: {' '.join(build_command)}")
