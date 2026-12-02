@@ -6,13 +6,25 @@ CONNECTION_URL (host:port, required), SECURE (HTTPS unless "false"), CA_CERT
 ACCESS_KEY, SECRET_KEY, TIMEOUT (seconds) and RETRIES.
 """
 
+import contextlib
 import logging
 import os
+import shutil
 import ssl
 import uuid
 
 import minio
 import urllib3
+
+
+def incr_io_env_file(filepath, key):
+    """Add the size of a file to a byte counter in the environment."""
+    incr_io_env(os.stat(filepath).st_size, key)
+
+
+def incr_io_env(val, key):
+    """Add val to a byte counter in the environment."""
+    os.environ[key] = str(int(os.getenv(key, "0")) + val)
 
 
 class LoggedRetry(urllib3.Retry):
@@ -78,33 +90,66 @@ class storage:
             name=name, extension=extension, random=str(uuid.uuid4()).split("-")[0]
         )
 
-    def upload(self, bucket, file, filepath):
-        """Upload a file under a unique key and return the key."""
-        key_name = storage.unique_name(file)
+    def upload(self, bucket, file, filepath, unique_name=True):
+        """Upload a file, by default under a unique key, and return the key."""
+        incr_io_env_file(filepath, "STORAGE_UPLOAD_BYTES")
+        key_name = storage.unique_name(file) if unique_name else file
         self.client.fput_object(bucket, key_name, filepath)
         return key_name
 
     def download(self, bucket, file, filepath):
-        """Download an object to a file."""
-        self.client.fget_object(bucket, file, filepath)
+        """Download an object to a file with one GET, replacing the file only when complete."""
+        response = self.client.get_object(bucket, file)
+        part = "{}.{}.part".format(filepath, uuid.uuid4().hex)
+        try:
+            with open(part, "wb") as f:
+                shutil.copyfileobj(response, f)
+            os.replace(part, filepath)
+        finally:
+            response.close()
+            response.release_conn()
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(part)
+        incr_io_env_file(filepath, "STORAGE_DOWNLOAD_BYTES")
 
     def download_directory(self, bucket, prefix, path):
-        """Download every object under a prefix."""
-        objects = self.client.list_objects(bucket, prefix, recursive=True)
-        for obj in objects:
-            file_name = obj.object_name
+        """Download every object under a prefix, creating its subfolders below path."""
+        for file_name in self.list_directory(bucket, prefix):
+            os.makedirs(os.path.join(path, os.path.dirname(file_name)), exist_ok=True)
             self.download(bucket, file_name, os.path.join(path, file_name))
 
-    def upload_stream(self, bucket, file, bytes_data):
-        """Upload an in-memory buffer under a unique key and return the key."""
-        key_name = storage.unique_name(file)
-        self.client.put_object(bucket, key_name, bytes_data, bytes_data.getbuffer().nbytes)
+    def upload_stream(self, bucket, file, data, unique_name=True):
+        """Upload a seekable stream, by default under a unique key, and return the key."""
+        size = data.seek(0, 2)
+        incr_io_env(size, "STORAGE_UPLOAD_BYTES")
+        data.seek(0)
+        key_name = storage.unique_name(file) if unique_name else file
+        self.client.put_object(bucket, key_name, data, size)
         return key_name
+
+    def _read(self, bucket, file, offset=0, length=0):
+        """Read an object, or length bytes of it from offset, and count the bytes."""
+        response = self.client.get_object(bucket, file, offset=offset, length=length)
+        try:
+            data = response.read()
+        finally:
+            response.close()
+            response.release_conn()
+        incr_io_env(len(data), "STORAGE_DOWNLOAD_BYTES")
+        return data
 
     def download_stream(self, bucket, file):
         """Return the content of an object."""
-        data = self.client.get_object(bucket, file)
-        return data.read()
+        return self._read(bucket, file)
+
+    def download_within_range(self, bucket, file, start_byte, stop_byte):
+        """Return bytes start_byte to stop_byte (inclusive) of an object as UTF-8 text."""
+        return self._read(bucket, file, start_byte, stop_byte - start_byte + 1).decode("utf-8")
+
+    def list_directory(self, bucket, prefix):
+        """Yield the key of every object under a prefix, across all listing pages."""
+        for obj in self.client.list_objects(bucket, prefix=prefix, recursive=True):
+            yield obj.object_name
 
     @staticmethod
     def get_instance():

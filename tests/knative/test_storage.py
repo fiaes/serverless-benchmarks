@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import minio
@@ -395,6 +396,115 @@ class Configuration(StorageTest):
         fixture["proxy"].delay = 1.5
         client = wrapper(**http_settings(REGION="us-east-1"))
         self.assertEqual(client.download_stream(BUCKET, "config/slow"), b"s")
+
+
+def counter(key):
+    """Bytes counted so far in a STORAGE_*_BYTES variable."""
+    return int(os.environ.get(key, "0"))
+
+
+class Api(StorageTest):
+    """Storage API of the cloud wrappers (#53)."""
+
+    def setUp(self):
+        """Use a wrapper that talks to SeaweedFS through the recording proxy."""
+        super().setUp()
+        self.storage = wrapper(**http_settings(REGION="us-east-1"))
+
+    def write(self, name, data):
+        """Create a local file and return its path."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_upload_with_unique_name(self):
+        """upload stores the file under a unique key and counts its bytes."""
+        data = os.urandom(1234)
+        key = self.storage.upload(BUCKET, "api/in.txt", self.write("in.txt", data))
+        self.assertRegex(key, r"^api/in\.[0-9a-f]{8}\.txt$")
+        self.assertEqual(self.get(key), data)
+        self.assertEqual(counter("STORAGE_UPLOAD_BYTES"), 1234)
+
+    def test_upload_keeps_name(self):
+        """upload with unique_name=False stores the file under the given key."""
+        path = self.write("fixed.txt", b"fixed")
+        self.assertEqual(
+            self.storage.upload(BUCKET, "api/fixed.txt", path, unique_name=False),
+            "api/fixed.txt",
+        )
+        self.assertEqual(self.get("api/fixed.txt"), b"fixed")
+
+    def test_upload_stream(self):
+        """upload_stream stores a buffer, by default under a unique key."""
+        key = self.storage.upload_stream(BUCKET, "api/stream.bin", io.BytesIO(b"s" * 100))
+        self.assertRegex(key, r"^api/stream\.[0-9a-f]{8}\.bin$")
+        self.assertEqual(self.get(key), b"s" * 100)
+        self.assertEqual(counter("STORAGE_UPLOAD_BYTES"), 100)
+        key = self.storage.upload_stream(
+            BUCKET, "api/stream-fixed.bin", io.BytesIO(b"f"), unique_name=False
+        )
+        self.assertEqual(key, "api/stream-fixed.bin")
+        self.assertEqual(self.get(key), b"f")
+
+    def test_download_with_one_get(self):
+        """download writes the object with a single GET and no HEAD."""
+        data = os.urandom(3000)
+        self.put("api/download.bin", data)
+        path = os.path.join(self.tmp, "download.bin")
+        self.storage.download(BUCKET, "api/download.bin", path)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertEqual(self.methods(), ["GET"])
+        self.assertEqual(os.listdir(self.tmp), ["download.bin"])
+        self.assertEqual(counter("STORAGE_DOWNLOAD_BYTES"), 3000)
+
+    def test_failed_download_leaves_no_file(self):
+        """A failed download leaves neither the target nor a temporary file."""
+        with self.assertRaises(minio.error.S3Error):
+            self.storage.download(BUCKET, "api/missing", os.path.join(self.tmp, "missing"))
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_download_stream(self):
+        """download_stream returns the object's bytes and counts them."""
+        self.put("api/stream", b"streamed")
+        self.assertEqual(bytes(self.storage.download_stream(BUCKET, "api/stream")), b"streamed")
+        self.assertEqual(counter("STORAGE_DOWNLOAD_BYTES"), 8)
+
+    def test_download_within_range(self):
+        """download_within_range returns the inclusive byte range as text."""
+        self.put("api/range", b"0123456789")
+        self.assertEqual(self.storage.download_within_range(BUCKET, "api/range", 2, 5), "2345")
+        self.assertEqual(fixture["proxy"].requests[0][2]["Range"], "bytes=2-5")
+        self.assertEqual(counter("STORAGE_DOWNLOAD_BYTES"), 4)
+
+    def test_download_directory(self):
+        """download_directory recreates the prefix's subfolders and counts bytes once."""
+        objects = {"dir/a.txt": b"a", "dir/sub/b.txt": b"bb", "dir/sub/deep/c.txt": b"ccc"}
+        for key, data in objects.items():
+            self.put(key, data)
+        self.put("other/x.txt", b"x")
+        self.storage.download_directory(BUCKET, "dir/", self.tmp)
+        for key, data in objects.items():
+            with open(os.path.join(self.tmp, key), "rb") as f:
+                self.assertEqual(f.read(), data)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "other")))
+        self.assertEqual(counter("STORAGE_DOWNLOAD_BYTES"), 6)
+
+    def test_list_directory_beyond_one_page(self):
+        """list_directory returns every key under the prefix, past 1000 objects."""
+        keys = ["list/%04d" % i for i in range(1005)]
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda key: self.put(key, b""), keys))
+        self.put("listing-elsewhere", b"")
+        self.assertEqual(sorted(self.storage.list_directory(BUCKET, "list/")), keys)
+        self.assertGreaterEqual(self.methods().count("GET"), 2)
+
+    def test_get_instance_is_shared(self):
+        """get_instance creates the wrapper once."""
+        module = load_wrapper()
+        with mock.patch.dict(os.environ, {"MINIO_STORAGE_CONNECTION_URL": "localhost:1"}):
+            self.assertIs(module.storage.get_instance(), module.storage.get_instance())
 
 
 if __name__ == "__main__":
