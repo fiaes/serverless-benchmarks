@@ -1,7 +1,7 @@
 # Platform Configuration
 
 SeBS supports three commercial serverless platforms: AWS Lambda, Azure Functions, and Google Cloud Functions.
-Furthermore, we support the open source FaaS system OpenWhisk.
+Furthermore, we support the open source FaaS systems OpenWhisk and Knative.
 
 The file `configs/example.json` contains all parameters that users can change
 to customize the deployment.
@@ -511,3 +511,47 @@ Start the storage with `sebs storage start` and pass the generated configuration
 
 OpenWhisk has a `shutdownStorage` switch that controls the behavior of SeBS.
 When set to true, SeBS will stop the object storage (RustFS or Minio) and ScyllaDB instances after finishing all work.
+
+## Knative
+
+SeBS expects users to deploy and configure a Knative instance. Below, you will find example instructions for deploying a Knative-enabled cluster instance. The configuration parameters of Knative for SeBS can be found in the `configs/example.json` file under the key `['deployment']['knative']`.
+
+### Pre-Requisites
+
+There are a few installations we expect users to have before proceeding further. Please install the following tools beforehand:
+* `kubectl`
+* `kind`
+* `helm`
+* `func` (It's a [Knative function CLI](https://knative.dev/docs/functions/install-func/#installing-the-func-cli) that is used to interact with your Knative functions directly from your command line. SeBS also makes use of this tool to `build` and `deploy` the benchmarks as Knative functions.)
+
+### Deployment
+
+In `tools/`, we included a script that helps you installing a fully configured Knative kind cluster (Kubernetes in Docker). You can run it using the following command:
+
+```sh
+./tools/knative_setup.sh
+```
+
+After running the script, make sure to export the path of the kubernetes configuration yaml file to `KUBECONFIG`. This file will automatically get created by the script you ran before and can be found in the `tools/bin/` folder. You can export it like this:
+
+```sh
+export KUBECONFIG=path/to/bin/folder/kubeconfig.yaml
+```
+
+This step is necessary to interact with the Knative-enabled kind cluster that was configured by the script above.
+
+> We use Knative's CLI tool [func](https://knative.dev/docs/functions/install-func/#installing-the-func-cli) to manage the deployment of functions to serve as Knative services. Please install `func` and configure it to point to your Knative installation.
+
+SeBS builds function images with `func build` and the S2I builder, using the base images from `configs/systems.json`, and pushes them to the registry configured in `docker_registry`.
+
+### Storage
+
+Start the storage with `sebs storage start` and pass the generated configuration to benchmark commands with `--storage-configuration`; see the [storage documentation](storage.md) for details. Functions run inside the Kubernetes cluster, so set the address advertised to functions with `--external-address` to an address reachable from the cluster.
+
+### Benchmark Deployment Example
+
+The following example shows how to deploy a benchmark to the Knative-enabled cluster:
+
+```sh
+sebs benchmark invoke 311.compression test --config configs/knative.json --deployment knative --language python --language-version 3.9 --storage-configuration storage.json
+```

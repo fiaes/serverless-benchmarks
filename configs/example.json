@@ -103,6 +103,17 @@
         "username": "",
         "password": ""
       }
+    },
+    "knative": {
+      "shutdownStorage": false,
+      "removeCluster": false,
+      "knativeExec": "func",
+      "experimentalManifest": false,
+      "docker_registry": {
+        "registry": "",
+        "username": "",
+        "password": ""
+      }
     }
   }
 }

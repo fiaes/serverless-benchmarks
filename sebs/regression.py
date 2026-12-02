@@ -88,6 +88,10 @@ deployments_azure = ["package"]
 architectures_openwhisk = ["x64"]
 deployments_openwhisk = ["container"]
 
+# Knative-specific configurations
+architectures_knative = ["x64"]
+deployments_knative = ["package"]
+
 # Local-specific configurations; functions run on the Docker daemon's architecture,
 # so CI selects one architecture per runner with --selected-architecture.
 architectures_local = ["x64", "arm64"]
@@ -1197,6 +1201,51 @@ class OpenWhiskTestSequenceJava(
         return deployment_client
 
 
+class KnativeTestSequence:
+    def get_deployment(self, benchmark_name, architecture, deployment_type):
+        deployment_name = "knative"
+        assert cloud_config, "Cloud configuration is required"
+
+        config_copy = copy.deepcopy(cloud_config)
+        config_copy["experiments"]["architecture"] = architecture
+        config_copy["experiments"]["system_variant"] = deployment_type
+
+        f = f"regression_{deployment_name}_{benchmark_name}_{architecture}_{deployment_type}.log"
+        deployment_client = self.client.get_deployment(  # type: ignore[attr-defined]
+            config_copy,
+            logging_filename=os.path.join(self.client.output_dir, f),  # type: ignore
+        )
+        with type(self).lock:  # type: ignore[attr-defined]
+            deployment_client.initialize(resource_prefix=RESOURCE_PREFIX, quiet=LOGGING_REDACTED)
+        return deployment_client
+
+
+class KnativeTestSequencePython(
+    KnativeTestSequence,
+    unittest.TestCase,
+    metaclass=TestSequenceMeta,
+    benchmarks=benchmarks_python,
+    architectures=architectures_knative,
+    deployments=deployments_knative,
+    deployment_name="knative",
+    triggers=[Trigger.TriggerType.HTTP],
+):
+    pass
+
+
+class KnativeTestSequenceNodejs(
+    KnativeTestSequence,
+    unittest.TestCase,
+    metaclass=TestSequenceMeta,
+    benchmarks=benchmarks_nodejs,
+    architectures=architectures_knative,
+    deployments=deployments_knative,
+    deployment_name="knative",
+    triggers=[Trigger.TriggerType.HTTP],
+):
+    pass
+
+
 class LocalTestSequence:
     """Shared deployment setup for benchmarks running in local Docker containers."""
 
@@ -1505,6 +1554,19 @@ def regression_suite(
         elif language == "java":
             suite.addTest(
                 unittest.defaultTestLoader.loadTestsFromTestCase(OpenWhiskTestSequenceJava)
+            )
+
+    if "knative" in providers:
+        assert (
+            "knative" in cloud_config["deployment"]
+        ), "Knative provider requested but not in deployment config"
+        if language == "python":
+            suite.addTest(
+                unittest.defaultTestLoader.loadTestsFromTestCase(KnativeTestSequencePython)
+            )
+        elif language == "nodejs":
+            suite.addTest(
+                unittest.defaultTestLoader.loadTestsFromTestCase(KnativeTestSequenceNodejs)
             )
 
     # Add local tests if requested

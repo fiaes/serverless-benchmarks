@@ -696,6 +696,10 @@ def has_platform(name: str) -> bool:
         elif name in ("local", "openwhisk"):
             # these don't have specific dependencies
             return True
+        elif name == "knative":
+            import yaml  # noqa: F401
+
+            return True
         else:
             return False
     except ImportError:
