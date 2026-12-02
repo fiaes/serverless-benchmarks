@@ -43,6 +43,9 @@ dependencies = [
     # Storage & Local
     "minio==5.0.10",
 
+    # Knative
+    "PyYAML",
+
     # AWS
     "boto3",
     "botocore",
@@ -108,6 +111,7 @@ packages = [
     "sebs.gcp",
     "sebs.local",
     "sebs.openwhisk",
+    "sebs.knative",
     "sebs.faas",
     "sebs.storage",
     "sebs.experiments",
