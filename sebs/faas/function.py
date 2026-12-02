@@ -16,6 +16,7 @@ and measurement collection.
 from __future__ import annotations
 
 import json
+import os
 import concurrent.futures
 from abc import ABC
 from abc import abstractmethod
@@ -421,6 +422,9 @@ class Trigger(ABC, LoggingBase):
         c.setopt(pycurl.HTTPHEADER, ["Content-Type: application/json"])
         c.setopt(pycurl.POST, 1)
         c.setopt(pycurl.URL, url)
+        # Connect to another host and port, but keep the URL and its Host header.
+        if os.environ.get("SEBS_SMOKE_CONNECT_TO"):
+            c.setopt(pycurl.CONNECT_TO, [os.environ["SEBS_SMOKE_CONNECT_TO"]])
         if not verify_ssl:
             c.setopt(pycurl.SSL_VERIFYHOST, 0)
             c.setopt(pycurl.SSL_VERIFYPEER, 0)
