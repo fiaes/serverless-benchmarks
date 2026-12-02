@@ -1,3 +1,9 @@
+"""Knative platform for SeBS.
+
+SeBS builds each benchmark as a Knative function with the func CLI and the
+S2I builder, deploys it with 'func deploy', and invokes it through the func
+CLI or the URL of the Knative service.
+"""
 from datetime import datetime
 import json
 import os
@@ -25,6 +31,8 @@ from .config import KnativeConfig
 
 
 class Knative(System):
+    """Knative deployment of SeBS functions, managed with the func CLI."""
+
     _config: KnativeConfig
 
     def __init__(
@@ -35,6 +43,15 @@ class Knative(System):
         docker_client: docker.client.DockerClient,
         logger_handlers: LoggingHandlers,
     ):
+        """Initialize the platform and log in to the Docker registry.
+
+        Args:
+            system_config: global SeBS configuration
+            config: Knative configuration
+            cache_client: cache client
+            docker_client: Docker client
+            logger_handlers: logging handlers
+        """
         super().__init__(
             system_config,
             cache_client,
@@ -65,13 +82,22 @@ class Knative(System):
         resource_prefix: Optional[str] = None,
         quiet: bool = False,
     ):
+        """Initialize the deployment resources.
+
+        Args:
+            config: system-specific parameters (unused)
+            resource_prefix: optional prefix of the resource ID
+            quiet: reduce logging
+        """
         self.initialize_resources(select_prefix=resource_prefix, quiet=quiet)
 
     @property
     def config(self) -> KnativeConfig:
+        """Return the Knative configuration."""
         return self._config
 
     def shutdown(self) -> None:
+        """Stop the storage if requested and save the cache."""
         if self.config.shutdownStorage and self.config.resources.storage_config:
             cast(S3CompatibleStorage, self.system_resources.get_storage()).stop()
         if self.config.removeCluster:
@@ -83,6 +109,14 @@ class Knative(System):
 
     def sanitize_benchmark_name_for_knative(self, name: str) -> str:
         # Replace invalid characters with hyphens
+        """Convert a benchmark name into a valid Knative service name.
+
+        Args:
+            name: benchmark name, e.g., 210.thumbnailer
+
+        Returns:
+            Lowercase name that starts with a letter, e.g., thumbnailer
+        """
         sanitized_name = re.sub(r"[^a-z0-9\-]+", "-", name.lower())
         # Ensure it starts with an alphabet
         sanitized_name_starts_with_alphabet = re.sub(r"^[^a-z]+", "", sanitized_name)
@@ -92,22 +126,52 @@ class Knative(System):
 
     @staticmethod
     def name() -> str:
+        """Return the platform name."""
         return "knative"
 
     @staticmethod
     def typename():
+        """Return the platform type name."""
         return "Knative"
 
     @staticmethod
     def function_type() -> Type[Function]:
+        """Return the function class of this platform."""
         return KnativeFunction
 
+    @staticmethod
+    def code_location(code_package: Benchmark) -> str:
+        """Return the directory of the packaged function.
+
+        Args:
+            code_package: benchmark
+
+        Returns:
+            Directory with func.yaml
+
+        Raises:
+            RuntimeError: when the benchmark has not been packaged
+        """
+        if code_package.code_location is None:
+            raise RuntimeError("Knative functions require a code package directory!")
+        return code_package.code_location
+
     def get_knative_func_cmd(self) -> List[str]:
+        """Return the func CLI command."""
         cmd = [self.config.knative_exec]
         return cmd
 
     def find_image(self, repository_name, image_tag) -> bool:
 
+        """Check if the image exists in the registry.
+
+        Args:
+            repository_name: image repository
+            image_tag: image tag
+
+        Returns:
+            True if the image exists
+        """
         if self.config.experimentalManifest:
             try:
                 # This requires enabling experimental Docker features
@@ -125,6 +189,12 @@ class Knative(System):
                 return False
 
     def update_func_yaml_with_resources(self, directory: str, memory: int):
+        """Set the memory request in func.yaml.
+
+        Args:
+            directory: function directory with func.yaml
+            memory: memory request
+        """
         yaml_path = os.path.join(directory, "func.yaml")
 
         with open(yaml_path, "r") as yaml_file:
@@ -194,6 +264,11 @@ class Knative(System):
             self.name(), language_name, architecture
         )
         builder_image = base_images.get(language_version)
+        if builder_image is None:
+            raise RuntimeError(
+                f"No Knative builder image for {language_name} {language_version} "
+                f"on {architecture}!"
+            )
 
         # Construct the build command
         build_command = [
@@ -370,6 +445,20 @@ class Knative(System):
         system_variant: SystemVariant,
         container_uri: str | None,
     ) -> "KnativeFunction":
+        """Deploy a new Knative function, or update an existing one.
+
+        Args:
+            code_package: benchmark to deploy
+            func_name: function name (the service name is derived from the benchmark)
+            system_variant: deployment variant
+            container_uri: container URI (unused, func builds the image)
+
+        Returns:
+            KnativeFunction with a library trigger
+
+        Raises:
+            RuntimeError: when func is missing or the deployment fails
+        """
         self.logging.info("Building Knative function")
         try:
             # Check if the function already exists
@@ -396,7 +485,9 @@ class Knative(System):
                 ).config
 
             if function_found:
-                self.logging.info(f"Benchmark function of {sanitize_benchmark_name} already exists.")
+                self.logging.info(
+                    f"Benchmark function of {sanitize_benchmark_name} already exists."
+                )
                 res = KnativeFunction(
                     sanitize_benchmark_name,
                     code_package.benchmark,
@@ -424,7 +515,7 @@ class Knative(System):
                                 "func",
                                 "deploy",
                                 "--path",
-                                code_package.code_location,
+                                self.code_location(code_package),
                             ],
                             capture_output=True,
                             check=True,
@@ -489,6 +580,17 @@ class Knative(System):
         system_variant: SystemVariant,
         container_uri: str | None,
     ):
+        """Redeploy an existing Knative function.
+
+        Args:
+            function: function to update
+            code_package: benchmark with the new code
+            system_variant: deployment variant
+            container_uri: container URI (unused, func builds the image)
+
+        Raises:
+            RuntimeError: when func is missing or the deployment fails
+        """
         self.logging.info(f"Updating an existing Knative function {function.name}.")
         function = cast(KnativeFunction, function)
         docker_image = self.system_config.benchmark_image_name(
@@ -501,7 +603,7 @@ class Knative(System):
 
         # Update func.yaml with resources before re-deployment
         self.update_func_yaml_with_resources(
-            code_package.code_location, code_package.benchmark_config.memory
+            self.code_location(code_package), code_package.benchmark_config.memory
         )
 
         try:
@@ -510,7 +612,7 @@ class Knative(System):
                     *self.get_knative_func_cmd(),
                     "deploy",
                     "--path",
-                    code_package.code_location,
+                    self.code_location(code_package),
                 ],
                 capture_output=True,
                 check=True,
@@ -519,7 +621,8 @@ class Knative(System):
 
         except FileNotFoundError as e:
             self.logging.error(
-                "Could not update Knative function - is the 'func' CLI installed and configured correctly?"
+                "Could not update Knative function - "
+                "is the 'func' CLI installed and configured correctly?"
             )
             raise RuntimeError(e) from e
         except subprocess.CalledProcessError as e:
@@ -529,10 +632,19 @@ class Knative(System):
             raise RuntimeError(e)
 
     def update_function_configuration(self, function: Function, code_package: Benchmark):
+        """Redeploy a function with the updated memory request.
+
+        Args:
+            function: function to update
+            code_package: benchmark with the new configuration
+
+        Raises:
+            RuntimeError: when func is missing or the deployment fails
+        """
         self.logging.info(f"Update configuration of an existing Knative function {function.name}.")
 
         self.update_func_yaml_with_resources(
-            code_package.code_location, code_package.benchmark_config.memory
+            self.code_location(code_package), code_package.benchmark_config.memory
         )
 
         try:
@@ -541,7 +653,7 @@ class Knative(System):
                     "func",
                     "deploy",
                     "--path",
-                    code_package.code_location,
+                    self.code_location(code_package),
                     "--push=false",
                 ],
                 capture_output=True,
@@ -558,6 +670,18 @@ class Knative(System):
             raise RuntimeError(e)
 
     def create_trigger(self, function: Function, trigger_type: Trigger.TriggerType) -> Trigger:
+        """Create a trigger of the function.
+
+        Args:
+            function: Knative function
+            trigger_type: LIBRARY or HTTP
+
+        Returns:
+            Trigger of the function
+
+        Raises:
+            RuntimeError: for other trigger types or when func is missing
+        """
         if trigger_type == Trigger.TriggerType.LIBRARY:
             return function.triggers(Trigger.TriggerType.LIBRARY)[0]
         elif trigger_type == Trigger.TriggerType.HTTP:
@@ -575,7 +699,8 @@ class Knative(System):
                 )
             except FileNotFoundError as e:
                 self.logging.error(
-                    "Could not retrieve Knative function configuration - is the 'func' CLI installed and configured correctly?"
+                    "Could not retrieve Knative function configuration - "
+                    "is the 'func' CLI installed and configured correctly?"
                 )
                 raise RuntimeError(e)
             stdout = response.stdout.decode("utf-8")
@@ -589,6 +714,11 @@ class Knative(System):
             raise RuntimeError("Not supported!")
 
     def cached_function(self, function: Function):
+        """Set the logging handlers of the triggers of a cached function.
+
+        Args:
+            function: cached function
+        """
         for trigger in function.triggers(Trigger.TriggerType.LIBRARY):
             trigger.logging_handlers = self.logging_handlers
         for trigger in function.triggers(Trigger.TriggerType.HTTP):
@@ -597,12 +727,30 @@ class Knative(System):
     def default_function_name(
         self, code_package: Benchmark, resources: Optional[Resources] = None
     ) -> str:
+        """Return the default function name.
+
+        Args:
+            code_package: benchmark
+            resources: deployment resources (unused)
+
+        Returns:
+            Name made of the benchmark, language and language version
+        """
         return (
             f"{code_package.benchmark}-{code_package.language_name}-"
             f"{code_package.language_version}"
         )
 
     def enforce_cold_start(self, functions: List[Function], code_package: Benchmark):
+        """Not supported on Knative.
+
+        Args:
+            functions: functions to restart
+            code_package: benchmark
+
+        Raises:
+            NotImplementedError: always
+        """
         raise NotImplementedError()
 
     def download_metrics(
@@ -613,4 +761,16 @@ class Knative(System):
         requests: Dict[str, ExecutionResult],
         metrics: dict,
     ):
+        """Not supported on Knative.
+
+        Args:
+            function_name: function name
+            start_time: start of the measurement
+            end_time: end of the measurement
+            requests: invocation results
+            metrics: output metrics
+
+        Raises:
+            NotImplementedError: always
+        """
         raise NotImplementedError()
