@@ -72,7 +72,7 @@ def handler(event):
     preds = [detect(net, frame) for frame in frames]
     
     frames_names = event["frames"]
-    frames_names = [x.split(".")[0] for x in event["frames"]]
+    frames_names = [os.path.basename(x).split(".")[0] for x in event["frames"]]
     
     preds = {f"{frames_names[idx]}": dets for idx, dets in enumerate(preds)}
 
