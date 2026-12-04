@@ -1,10 +1,14 @@
-"""Tests of the Knative Python storage wrapper against a throwaway SeaweedFS.
+"""Tests of the Knative Python storage wrapper against a throwaway MinIO.
 
-The module starts one SeaweedFS container with an S3 gateway that serves plain
-HTTP and HTTPS (certificate from a private CA generated for the run), and
-removes it afterwards. It uses the `docker` CLI, so DOCKER_CONTEXT selects the
-daemon. Requests are observed through a small recording proxy in front of the
-HTTP port. Run from the repository root:
+The wrapper runs with the minio package of the Knative function image, not the
+older one SeBS itself depends on, so the module installs that version into a
+temporary directory with a dedicated virtual environment's pip and imports it
+from there. It then starts one MinIO container serving HTTPS (certificate from
+a private CA generated for the run) and removes it afterwards. It uses the
+`docker` CLI, so DOCKER_CONTEXT selects the daemon. Plain HTTP and request
+observation go through a small recording proxy in front of MinIO. The module is
+skipped when Docker or that minio version is unavailable. Run it on its own
+from the repository root, since minio cannot be replaced once imported:
 
     python -m unittest tests.knative.test_storage
 """
@@ -13,9 +17,12 @@ import http.client
 import http.server
 import importlib.util
 import io
+import json
 import os
 import shutil
+import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,20 +31,20 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-import minio
-
-IMAGE = (
-    "chrislusf/seaweedfs:4.47"
-    "@sha256:ce9e796f1fe6f06968f4c04bdaf8f678dad9c8acdfef3d244133d71bfa6bf882"
-)
+ROOT = os.path.join(os.path.dirname(__file__), *[os.pardir] * 2)
 ACCESS_KEY = "synthetic-access"
 SECRET_KEY = "synthetic-secret-key"
 BUCKET = "sebs-wrapper-test"
-WRAPPER = os.path.join(
-    os.path.dirname(__file__), *[os.pardir] * 2, "benchmarks/wrappers/knative/python/storage.py"
-)
+WRAPPER = os.path.join(ROOT, "benchmarks/wrappers/knative/python/storage.py")
 
 fixture: dict = {}
+minio = None  # the function image's minio module, imported by setUpModule
+
+
+def config(name):
+    """Load a JSON file from configs/."""
+    with open(os.path.join(ROOT, "configs", name)) as f:
+        return json.load(f)
 
 
 def load_wrapper():
@@ -69,7 +76,7 @@ def http_settings(**settings):
 
 
 class RecordingProxy(http.server.BaseHTTPRequestHandler):
-    """Forwards requests to SeaweedFS, records them, and can inject failures."""
+    """Forwards requests to MinIO, records them, and can inject failures."""
 
     protocol_version = "HTTP/1.1"
 
@@ -88,7 +95,9 @@ class RecordingProxy(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        upstream = http.client.HTTPConnection("127.0.0.1", server.upstream_port, timeout=30)
+        upstream = http.client.HTTPSConnection(
+            "localhost", server.upstream_port, timeout=30, context=server.context
+        )
         upstream.request(self.command, self.path, body, dict(self.headers))
         response = upstream.getresponse()
         data = response.read()
@@ -120,10 +129,48 @@ def setUpModule():
         raise
 
 
+def import_function_minio(tmp):
+    """Install the function image's minio into tmp and import it, or skip."""
+    global minio
+    packages = config("systems.json")["knative"]["languages"]["python"]["deployment"]["packages"]
+    requirement = next(p for p in packages if p.startswith("minio=="))
+    version = requirement.split("==")[1]
+    for module in ("minio", "urllib3"):
+        if module in sys.modules:
+            raise unittest.SkipTest(
+                "%s was imported before this module; run it on its own to test minio %s"
+                % (module, version)
+            )
+    venv, site = os.path.join(tmp, "venv"), os.path.join(tmp, "site")
+    try:
+        subprocess.run(
+            (sys.executable, "-m", "venv", venv), check=True, capture_output=True, timeout=120
+        )
+        subprocess.run(
+            (os.path.join(venv, "bin", "python"), "-m", "pip", "install", "--quiet")
+            + ("--disable-pip-version-check", "--target", site, requirement),
+            check=True,
+            capture_output=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise unittest.SkipTest("cannot install %s: %s" % (requirement, e))
+    sys.path.insert(0, site)
+    minio = importlib.import_module("minio")
+    if minio.__version__ != version:
+        raise unittest.SkipTest("imported minio %s instead of %s" % (minio.__version__, version))
+
+
 def start_fixture():
-    """Start SeaweedFS with HTTP and HTTPS S3 ports, and the recording proxy."""
+    """Install the function's minio, start MinIO with HTTPS, and the recording proxy."""
+    try:
+        docker("info")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise unittest.SkipTest("Docker is unavailable: %s" % e)
     tmp = tempfile.mkdtemp(prefix="sebs-knative-storage-")
     fixture["tmp"] = tmp
+    import_function_minio(tmp)
+    import urllib3
 
     def openssl(*args):
         """Run openssl in the fixture directory."""
@@ -145,6 +192,9 @@ def start_fixture():
         "ca.crt",
         "-addext",
         "basicConstraints=critical,CA:TRUE",
+        # Python 3.13 verifies strictly and rejects a CA without key usage.
+        "-addext",
+        "keyUsage=critical,keyCertSign",
     )
     openssl(
         "req",
@@ -181,17 +231,17 @@ def start_fixture():
         "-out",
         "server.crt",
     )
-    with open(os.path.join(tmp, "s3.json"), "w") as f:
-        f.write(
-            '{"identities": [{"name": "test", "credentials": [{"accessKey": "%s",'
-            ' "secretKey": "%s"}], "actions": ["Admin", "Read", "Write", "List"]}]}'
-            % (ACCESS_KEY, SECRET_KEY)
-        )
-    for name in os.listdir(tmp):
-        os.chmod(os.path.join(tmp, name), 0o644)
-    with open(os.path.join(tmp, "ca.crt")) as f:
+    os.mkdir(os.path.join(tmp, "certs"))
+    shutil.copy(os.path.join(tmp, "server.crt"), os.path.join(tmp, "certs", "public.crt"))
+    shutil.copy(os.path.join(tmp, "server.key"), os.path.join(tmp, "certs", "private.key"))
+    for name in os.listdir(os.path.join(tmp, "certs")):
+        os.chmod(os.path.join(tmp, "certs", name), 0o644)
+    ca_file = os.path.join(tmp, "ca.crt")
+    with open(ca_file) as f:
         fixture["ca"] = f.read()
 
+    minio_config = config("storage-minio.json")["object"]["minio"]
+    image = "spcleth/serverless-benchmarks:minio-reproducibility-archive-" + minio_config["version"]
     name = "sebs-knative-storage-test-" + uuid.uuid4().hex[:12]
     docker(
         "create",
@@ -200,43 +250,38 @@ def start_fixture():
         "--memory",
         "1g",
         "-p",
-        "127.0.0.1::8333",
-        "-p",
-        "127.0.0.1::8443",
-        "--entrypoint",
-        "weed",
-        IMAGE,
+        "127.0.0.1::9000",
+        "-e",
+        "MINIO_ROOT_USER=" + ACCESS_KEY,
+        "-e",
+        "MINIO_ROOT_PASSWORD=" + SECRET_KEY,
+        image,
         "server",
-        "-dir=/data",
-        "-master.peers=none",
-        "-master.volumeSizeLimitMB=64",
-        "-volume.max=4",
-        "-master.telemetry=false",
-        "-s3",
-        "-s3.config=/cfg/s3.json",
-        "-s3.port=8333",
-        "-s3.port.https=8443",
-        "-s3.cert.file=/cfg/server.crt",
-        "-s3.key.file=/cfg/server.key",
-        "-s3.port.iceberg=0",
-        "-s3.port.lance=0",
-        "-s3.iam=false",
+        "/data",
+        "--certs-dir",
+        "/certs",
     )
     fixture["container"] = name
-    docker("cp", tmp + "/.", name + ":/cfg")
+    docker("cp", os.path.join(tmp, "certs") + "/.", name + ":/certs")
     docker("start", name)
-    port = int(docker("port", name, "8333/tcp").split(":")[-1])
-    fixture["https"] = "localhost:" + docker("port", name, "8443/tcp").split(":")[-1].strip()
+    port = int(docker("port", name, "9000/tcp").split(":")[-1])
+    fixture["https"] = "localhost:%d" % port
 
     proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RecordingProxy)
     proxy.upstream_port = port
+    proxy.context = ssl.create_default_context(cafile=ca_file)
     proxy.requests, proxy.fail, proxy.delay = [], {}, 0
     # A client that timed out leaves the delayed handler writing to a closed socket.
     proxy.handle_error = lambda *args: None
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     fixture["proxy"] = proxy
 
-    client = minio.Minio("127.0.0.1:%d" % port, ACCESS_KEY, SECRET_KEY, secure=False)
+    client = minio.Minio(
+        fixture["https"],
+        ACCESS_KEY,
+        SECRET_KEY,
+        http_client=urllib3.PoolManager(cert_reqs="CERT_REQUIRED", ca_certs=ca_file),
+    )
     deadline = time.monotonic() + 90
     while True:
         try:
@@ -252,13 +297,16 @@ def start_fixture():
 
 
 def tearDownModule():
-    """Remove the container, the proxy and the temporary directory."""
+    """Remove the container, the proxy, the temporary directory and the import path."""
     if "proxy" in fixture:
         fixture["proxy"].shutdown()
     if "container" in fixture:
         docker("rm", "-f", fixture["container"])
     if "tmp" in fixture:
         shutil.rmtree(fixture["tmp"], ignore_errors=True)
+        site = os.path.join(fixture["tmp"], "site")
+        if site in sys.path:
+            sys.path.remove(site)
 
 
 class StorageTest(unittest.TestCase):
@@ -293,7 +341,7 @@ class StorageTest(unittest.TestCase):
 
 
 class Configuration(StorageTest):
-    """Configuration only from MINIO_STORAGE_* variables (#52)."""
+    """Configuration only from MINIO_STORAGE_* variables."""
 
     def test_missing_endpoint_fails_at_start(self):
         """Without MINIO_STORAGE_CONNECTION_URL the wrapper refuses to start."""
@@ -404,10 +452,10 @@ def counter(key):
 
 
 class Api(StorageTest):
-    """Storage API of the cloud wrappers (#53)."""
+    """Storage API of the cloud wrappers."""
 
     def setUp(self):
-        """Use a wrapper that talks to SeaweedFS through the recording proxy."""
+        """Use a wrapper that talks to MinIO through the recording proxy."""
         super().setUp()
         self.storage = wrapper(**http_settings(REGION="us-east-1"))
 
