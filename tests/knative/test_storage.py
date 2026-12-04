@@ -15,7 +15,6 @@ from the repository root, since minio cannot be replaced once imported:
 
 import http.client
 import http.server
-import importlib
 import importlib.util
 import io
 import json
@@ -193,6 +192,9 @@ def start_fixture():
         "ca.crt",
         "-addext",
         "basicConstraints=critical,CA:TRUE",
+        # Python 3.13 verifies strictly and rejects a CA without key usage.
+        "-addext",
+        "keyUsage=critical,keyCertSign",
     )
     openssl(
         "req",
