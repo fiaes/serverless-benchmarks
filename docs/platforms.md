@@ -605,6 +605,37 @@ docker exec func-control-plane curl -s -o /dev/null -w '%{http_code}\n' http://$
 The check prints `200`.
 On a Linux host, the address detected by default (the IP of the host's default interface) is usually reachable from the node as well; run the same check against it.
 
+### External S3 Storage
+
+Functions can also use another S3-compatible store, e.g., a managed service or a store with HTTPS, instead of the address that SeBS gives them.
+The Python storage wrapper of Knative functions reads only these environment variables:
+
+| Variable | Meaning | Default |
+|----------|---------|---------|
+| `MINIO_STORAGE_CONNECTION_URL` | `host:port` of the store (required) | set by SeBS from the storage configuration |
+| `MINIO_STORAGE_ACCESS_KEY`, `MINIO_STORAGE_SECRET_KEY` | credentials | set by SeBS from the storage configuration |
+| `MINIO_STORAGE_SECURE` | `false` selects plain HTTP | HTTPS in the wrapper; SeBS sets `false` for its own storage |
+| `MINIO_STORAGE_CA_CERT` | PEM certificates of a private CA, trusted in addition to the system store | none |
+| `MINIO_STORAGE_REGION` | region of the store; skips the bucket location lookup | looked up |
+| `MINIO_STORAGE_TIMEOUT` | connect and read timeout in seconds | 300 |
+| `MINIO_STORAGE_RETRIES` | retries of reads (GET and HEAD); uploads are never retried | 5 |
+
+SeBS writes the first three variables and `MINIO_STORAGE_SECURE=false` into the `func.yaml` of every function.
+To change them for functions without changing the storage that SeBS itself uses, export the same name prefixed with `SEBS_FUNCTION_` before deploying, e.g.:
+
+```sh
+export SEBS_FUNCTION_MINIO_STORAGE_CONNECTION_URL=s3.example.com:443
+export SEBS_FUNCTION_MINIO_STORAGE_ACCESS_KEY=<access key>
+export SEBS_FUNCTION_MINIO_STORAGE_SECRET_KEY=<secret key>
+export SEBS_FUNCTION_MINIO_STORAGE_SECURE=true
+export SEBS_FUNCTION_MINIO_STORAGE_CA_CERT="$(cat ca.pem)"   # only for a private CA
+```
+
+`SEBS_FUNCTION_MINIO_STORAGE_REGION`, `..._TIMEOUT` and `..._RETRIES` work the same way.
+SeBS still uses its own storage configuration to upload benchmark inputs, so the store that functions read must hold the same buckets and objects.
+The function image must be rebuilt after changing these values: remove the `cache/` directory, as for a changed registry below.
+Every retry that the wrapper makes is logged as a warning in the function's logs.
+
 ### Benchmark Deployment Example
 
 Deploy and invoke a benchmark that uses object storage; the first run builds the image, pushes it to the registry and creates the Knative service:

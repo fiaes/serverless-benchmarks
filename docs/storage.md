@@ -130,6 +130,8 @@ HTTP/1.1 200 OK
 healthy: 10.10.1.15:9012
 ```
 
+Knative functions can also use an external S3 store with HTTPS and a private CA; see [External S3 Storage](platforms.md#external-s3-storage).
+
 ## Lifecycle Management
 
 By default, storage containers are retained after experiments complete. This allows you to run multiple experiments without redeploying and repopulating storage.
