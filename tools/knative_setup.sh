@@ -102,9 +102,11 @@ set_versions() {
         # Note: Kubernetes Version node image per Kind releases (full hash is suggested):
         # https://github.com/kubernetes-sigs/kind/releases
         kind_node_version=v1.29.2@sha256:51a1434a5397193442f0be2a297b488b6c919ce8a3931be0ce822606ea5ca245
-        knative_serving_version="v$(get_latest_release_version "knative" "serving")"
-        knative_eventing_version="v$(get_latest_release_version "knative" "eventing")"
-        contour_version="v$(get_latest_release_version "knative-extensions" "net-contour")"
+        # Knative releases require a minimum Kubernetes version, so the Knative
+        # versions are pinned to ones that support the node image above.
+        knative_serving_version="v1.16.3"
+        knative_eventing_version="v1.16.7"
+        contour_version="v1.16.1"
 }
 
 main() {
@@ -127,11 +129,7 @@ main() {
         ) &
         (
                 set -o pipefail
-                (eventing && namespace) 2>&1 | sed -e 's/^/evt /'
-        ) &
-        (
-                set -o pipefail
-                registry 2>&1 | sed -e 's/^/reg /'
+                (eventing && namespace && registry) 2>&1 | sed -e 's/^/evt /'
         ) &
 
         local job
@@ -142,46 +140,6 @@ main() {
         next_steps
 
         echo -e "\n${green}🎉 DONE${reset}\n"
-}
-
-# Retrieve latest version from given Knative repository tags
-# On 'main' branch the latest released version is returned
-# On 'release-x.y' branch the latest patch version for 'x.y.*' is returned
-# Similar to hack/library.sh get_latest_knative_yaml_source()
-function get_latest_release_version() {
-        local org_name="$1"
-        local repo_name="$2"
-        local major_minor=""
-        if is_release_branch; then
-                local branch_name
-                branch_name="$(current_branch)"
-                major_minor="${branch_name##release-}"
-        fi
-        local version
-        version="$(git ls-remote --tags --ref https://github.com/"${org_name}"/"${repo_name}".git |
-                grep "${major_minor}" |
-                cut -d '-' -f2 |
-                cut -d 'v' -f2 |
-                sort -Vr |
-                head -n 1)"
-        echo "${version}"
-}
-
-# Returns whether the current branch is a release branch.
-function is_release_branch() {
-        [[ $(current_branch) =~ ^release-[0-9\.]+$ ]]
-}
-
-# Returns the current branch.
-# Taken from knative/hack. The function covers Knative CI use cases and local variant.
-function current_branch() {
-        local branch_name=""
-        # Get the branch name from Prow's env var, see https://github.com/kubernetes/test-infra/blob/master/prow/jobs.md.
-        # Otherwise, try getting the current branch from git.
-        ((${IS_PROW:-})) && branch_name="${PULL_BASE_REF:-}"
-        [[ -z "${branch_name}" ]] && branch_name="${GITHUB_BASE_REF:-}"
-        [[ -z "${branch_name}" ]] && branch_name="$(git rev-parse --abbrev-ref HEAD)"
-        echo "${branch_name}"
 }
 
 kubernetes() {
@@ -200,6 +158,9 @@ nodes:
       listenAddress: "127.0.0.1"
     - containerPort: 30022
       hostPort: 30022
+      listenAddress: "127.0.0.1"
+    - containerPort: 5001
+      hostPort: 5001
       listenAddress: "127.0.0.1"
 containerdConfigPatches:
 - |-
@@ -359,7 +320,7 @@ spec:
     resources: {}
     ports:
     - containerPort: 5000
-      hostPort: 5000
+      hostPort: 5001
       protocol: TCP
   nodeSelector:
     kubernetes.io/hostname: func-control-plane
