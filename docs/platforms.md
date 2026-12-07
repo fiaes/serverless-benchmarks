@@ -514,44 +514,117 @@ When set to true, SeBS will stop the object storage (RustFS or Minio) and Scylla
 
 ## Knative
 
-SeBS expects users to deploy and configure a Knative instance. Below, you will find example instructions for deploying a Knative-enabled cluster instance. The configuration parameters of Knative for SeBS can be found in the `configs/example.json` file under the key `['deployment']['knative']`.
+SeBS builds each benchmark as a container image with the Knative [`func`](https://knative.dev/docs/functions/install-func/) CLI (S2I builder) and deploys it as a Knative Service.
+Invocations use `func invoke`.
+You can use an existing Knative installation; below we describe how to create a local one with [kind](https://kind.sigs.k8s.io/) and run a benchmark on it.
+The steps were verified with Docker running in a VM (Colima on macOS) and with `func` 0.51.0; on a Linux host with a local Docker daemon, the same steps apply.
 
 ### Pre-Requisites
 
-There are a few installations we expect users to have before proceeding further. Please install the following tools beforehand:
-* `kubectl`
-* `kind`
-* `helm`
-* `func` (It's a [Knative function CLI](https://knative.dev/docs/functions/install-func/#installing-the-func-cli) that is used to interact with your Knative functions directly from your command line. SeBS also makes use of this tool to `build` and `deploy` the benchmarks as Knative functions.)
+Install the following tools beforehand:
+* `docker`, with a daemon that `kind` can use
+* `kubectl`, `kind`, `helm`, and `jq`
+* `func`, the Knative function CLI, which SeBS uses to `build` and `deploy` the benchmarks as Knative services
 
-### Deployment
+### Cluster
 
-In `tools/`, we included a script that helps you installing a fully configured Knative kind cluster (Kubernetes in Docker). You can run it using the following command:
+The script `tools/knative_setup.sh` creates a kind cluster named `func` with Knative Serving and Eventing, the Contour ingress, MetalLB, and a container registry that is reachable as `localhost:5001` both from the host and from the cluster node.
+It pins the Kubernetes and Knative versions, since Knative releases require a minimum Kubernetes version.
+The kubeconfig is written to `tools/bin/kubeconfig.yaml`, unless `KUBECONFIG` is set before running the script.
 
 ```sh
 ./tools/knative_setup.sh
+export KUBECONFIG=$PWD/tools/bin/kubeconfig.yaml
+kubectl get pods --all-namespaces
 ```
 
-After running the script, make sure to export the path of the kubernetes configuration yaml file to `KUBECONFIG`. This file will automatically get created by the script you ran before and can be found in the `tools/bin/` folder. You can export it like this:
+All pods should be `Running` or `Completed` (the script returns after waiting for them).
+The registry uses host port 5001 because port 5000 is taken by AirPlay on macOS.
+
+### Configuration
+
+The Knative parameters are in `configs/example.json` under `deployment.knative`:
+
+| Key | Meaning |
+| --- | --- |
+| `knativeExec` | `func` executable used to list, describe and invoke functions |
+| `shutdownStorage` | stop the self-hosted storage after the run |
+| `removeCluster` | not supported by SeBS; leave `false` |
+| `experimentalManifest` | check whether an image exists with `docker manifest inspect` before building |
+| `docker_registry.registry` | registry that receives the function images; for the kind cluster above, `localhost:5001` |
+| `docker_registry.username`, `docker_registry.password` | credentials of the registry; empty for the local registry |
+
+Create a configuration for the local cluster from the example, and set the deployment to `knative`:
 
 ```sh
-export KUBECONFIG=path/to/bin/folder/kubeconfig.yaml
+python3 - <<'EOF'
+import json
+config = json.load(open("configs/example.json"))
+config["experiments"]["deployment"] = "knative"
+config["deployment"]["name"] = "knative"
+config["deployment"]["knative"]["docker_registry"]["registry"] = "localhost:5001"
+json.dump(config, open("configs/knative.json", "w"), indent=2)
+EOF
 ```
 
-This step is necessary to interact with the Knative-enabled kind cluster that was configured by the script above.
+The resulting `deployment.knative` section is:
 
-> We use Knative's CLI tool [func](https://knative.dev/docs/functions/install-func/#installing-the-func-cli) to manage the deployment of functions to serve as Knative services. Please install `func` and configure it to point to your Knative installation.
-
-SeBS builds function images with `func build` and the S2I builder, using the base images from `configs/systems.json`, and pushes them to the registry configured in `docker_registry`.
+```json
+"knative": {
+  "shutdownStorage": false,
+  "removeCluster": false,
+  "knativeExec": "func",
+  "experimentalManifest": false,
+  "docker_registry": {
+    "registry": "localhost:5001",
+    "username": "",
+    "password": ""
+  }
+}
+```
 
 ### Storage
 
-Start the storage with `sebs storage start` and pass the generated configuration to benchmark commands with `--storage-configuration`; see the [storage documentation](storage.md) for details. Functions run inside the Kubernetes cluster, so set the address advertised to functions with `--external-address` to an address reachable from the cluster.
+Functions on Knative use the object storage that SeBS starts as a Docker container; see the [storage documentation](storage.md).
+The address that SeBS advertises to functions (`external_address` in the generated file) must be reachable from the cluster node.
+
+```sh
+sebs storage start object configs/storage.json --output-json storage.json --external-address 127.0.0.1
+```
+
+With Docker in a VM on macOS, the host cannot reach the container's bridge address, and `127.0.0.1` is what the host uses to reach the mapped port.
+The cluster node, however, reaches the VM through the gateway of the `kind` Docker network.
+Replace `external_address` in `storage.json` with that gateway and the mapped port, and check that the node can connect:
+
+```sh
+GATEWAY=$(docker network inspect kind | jq -r '.[0].IPAM.Config[].Gateway' | grep -v :)
+sed -i.bak "s/\"external_address\": \"[^\"]*\"/\"external_address\": \"$GATEWAY:9011\"/" storage.json
+docker exec func-control-plane curl -s -o /dev/null -w '%{http_code}\n' http://$GATEWAY:9011/health
+```
+
+The check prints `200`.
+On a Linux host, the address detected by default (the IP of the host's default interface) is usually reachable from the node as well; run the same check against it.
 
 ### Benchmark Deployment Example
 
-The following example shows how to deploy a benchmark to the Knative-enabled cluster:
+Deploy and invoke a benchmark that uses object storage; the first run builds the image, pushes it to the registry and creates the Knative service:
 
 ```sh
-sebs benchmark invoke 311.compression test --config configs/knative.json --deployment knative --language python --language-version 3.9 --storage-configuration storage.json
+sebs benchmark invoke 210.thumbnailer test --config configs/knative.json --deployment knative \
+  --language python --language-version 3.9 --storage-configuration storage.json
+```
+
+The command prints the build and deployment steps and writes the invocation results to `experiments.json` in the output directory.
+`kubectl get ksvc` lists the deployed service as ready.
+A benchmark without storage, e.g., `110.dynamic-html`, works the same way.
+
+SeBS caches the code package, including the registry name embedded in it.
+After changing the registry in the configuration, remove the cache directory (`cache/` by default) before running again.
+
+### Cleanup
+
+```sh
+kubectl delete ksvc --all
+kind delete cluster --name func
+sebs storage stop object storage.json
 ```
