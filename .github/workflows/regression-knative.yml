@@ -1,0 +1,148 @@
+name: Knative Regression on kind
+
+on:
+  workflow_call:
+    inputs:
+      code_ref:
+        description: Approved commit to test; empty uses the triggering commit
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - "feature/**"
+
+jobs:
+  regression:
+    name: python 3.9 x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      KIND_VERSION: v0.27.0
+      FUNC_VERSION: knative-v1.24.0
+      REGISTRY_PORT: "5001"
+      RESOURCE_PREFIX: ci
+      LANGUAGE: python
+      LANGUAGE_VERSION: "3.9"
+      ARCHITECTURE: x64
+      KUBECONFIG: ${{ github.workspace }}/tools/bin/kubeconfig.yaml
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.code_ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install kind
+        run: |
+          curl -fsSLo kind https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64
+          sudo install -m 0755 kind /usr/local/bin/kind
+          kind version
+
+      - name: Install func
+        run: |
+          curl -fsSLo func \
+            https://github.com/knative/func/releases/download/${FUNC_VERSION}/func_linux_amd64
+          sudo install -m 0755 func /usr/local/bin/func
+          func version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          enable-cache: ${{ inputs.code_ref == '' }}
+
+      - name: Create virtual environment and install SeBS
+        run: |
+          uv venv
+          uv pip install .
+
+      - name: Create kind cluster with Knative
+        timeout-minutes: 25
+        run: ./tools/knative_setup.sh
+
+      - name: Start RustFS
+        run: |
+          set -o pipefail
+          uv run sebs storage start object configs/storage.json --output-json storage.json
+
+      - name: Advertise the storage through the kind network gateway
+        run: |
+          GATEWAY=$(docker network inspect kind | jq -r '.[0].IPAM.Config[].Gateway' | grep -v :)
+          sed -i "s/\"external_address\": \"[^\"]*\"/\"external_address\": \"${GATEWAY}:9011\"/" storage.json
+          docker exec func-control-plane curl -fs -o /dev/null http://${GATEWAY}:9011/health
+
+      - name: Create Knative regression config
+        run: |
+          jq \
+            --arg registry "localhost:${REGISTRY_PORT}" \
+            '
+            .experiments.deployment = "knative"
+            | .deployment.name = "knative"
+            | .deployment.knative.docker_registry.registry = $registry
+            | .experiments.runtime.language = "python"
+            | .experiments.runtime.version = "3.9"
+            ' configs/example.json > knative-regression.json
+
+      - name: Run Knative regression
+        id: regression
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          for benchmark in 110.dynamic-html 210.thumbnailer; do
+            uv run sebs benchmark regression test \
+              --config knative-regression.json \
+              --storage-configuration storage.json \
+              --deployment knative \
+              --language ${LANGUAGE} \
+              --language-version ${LANGUAGE_VERSION} \
+              --architecture ${ARCHITECTURE} \
+              --selected-architecture \
+              --resource-prefix ${RESOURCE_PREFIX} \
+              --benchmark-name ${benchmark} \
+              --filter-output
+          done
+
+      - name: Diagnostics on failure
+        if: steps.regression.outcome == 'failure'
+        run: |
+          mkdir -p diagnostics
+          {
+            echo "=== pods ==="
+            kubectl get pods -A
+            echo "=== ksvc ==="
+            kubectl get ksvc -A
+            kubectl describe ksvc -A
+            echo "=== function pods logs ==="
+            kubectl logs -n default --all-containers --tail=200 -l serving.knative.dev/service || true
+            echo "=== registry contents ==="
+            curl -s http://localhost:${REGISTRY_PORT}/v2/_catalog || true
+          } 2>&1 | tee diagnostics/cluster-diagnostics.txt
+
+      - name: Upload regression artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: knative-regression-artifacts-python-3.9-x64
+          path: |
+            diagnostics/
+            regression-cache/
+            storage.json
+            knative-regression.json
+            regression_*.json
+          if-no-files-found: ignore
+
+      - name: Fail job when regression failed
+        if: steps.regression.outcome == 'failure'
+        run: exit 1
+
+      - name: Cleanup
+        if: always()
+        run: |
+          uv run sebs storage stop object storage.json || true
+          kind delete cluster --name func || true
